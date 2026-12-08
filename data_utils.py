@@ -69,6 +69,15 @@ DISTRICT_TO_REGION = {
 }
 REGION_ORDER = ["NC Region", "NE Region", "Central Region"]
 
+# ---------------------------------------------------------------- open-issue ageing buckets
+AGE_BUCKET_ORDER = ["Under 30 days", "30–60 days", "60–90 days", "90+ days"]
+AGE_BUCKET_COLORS = {
+    "Under 30 days": "#22C55E",   # fresh
+    "30–60 days": "#F59E0B",
+    "60–90 days": "#F97316",
+    "90+ days": "#DC2626",        # long overdue
+}
+
 
 def _normalize_status(raw: str) -> str:
     if not isinstance(raw, str) or not raw.strip():
@@ -368,6 +377,61 @@ def build_monthly_trend(f_records: pd.DataFrame, f_merged: pd.DataFrame) -> pd.D
     trend["Period"] = trend["Period"].dt.to_timestamp()
     trend = trend.sort_values("Period")
     return trend
+
+
+def build_open_issue_age_buckets(f_merged: pd.DataFrame):
+    """Open issues (Status == 'Issue') grouped by age = today minus the issue's
+    own Created date. Buckets don't overlap: 0-29, 30-59, 60-89, 90+ days.
+    Returns (buckets_df, n_missing_created) where buckets_df has columns
+    Age, Issues, Oldest (days, oldest issue in the bucket) and Attention
+    (issues in the bucket flagged 'Need immediate attention')."""
+    today = pd.Timestamp.today().normalize()
+    open_all = f_merged[f_merged["Status"] == "Issue"]
+    open_dated = open_all[open_all["Created"].notna()].copy()
+    n_missing = int(len(open_all) - len(open_dated))
+
+    open_dated["AgeDays"] = (today - open_dated["Created"].dt.normalize()).dt.days.clip(lower=0)
+    open_dated["AgeBucket"] = pd.cut(
+        open_dated["AgeDays"], bins=[-1, 29, 59, 89, float("inf")], labels=AGE_BUCKET_ORDER,
+    )
+    grp = open_dated.groupby("AgeBucket", observed=False)
+    out = pd.DataFrame({
+        "Issues": grp.size(),
+        "Oldest": grp["AgeDays"].max(),
+        "Attention": open_dated[open_dated["Flag"] == ATTENTION_LABEL].groupby("AgeBucket", observed=False).size(),
+    }).reindex(AGE_BUCKET_ORDER).fillna(0).astype(int)
+    out.index.name = "Age"
+    return out.reset_index(), n_missing
+
+
+def build_monthly_status_trend(f_merged: pd.DataFrame) -> pd.DataFrame:
+    """Month-by-month Issues reported / Closed / Escalated / ActionTaken
+    (Closed + Escalated) plus the running (cumulative) total of each.
+    - Issues reported -> month of the visit (DateOfVisit), same as the rest of the dashboard.
+    - Closed / Escalated -> month the issue was last modified (when the action was recorded).
+    Months with no activity inside the range are kept as zeros so the cumulative
+    lines stay continuous. Returns an empty frame when there is nothing to plot."""
+    cols = ["Issues", "Closed", "Escalated"]
+    dated = f_merged.dropna(subset=["DateOfVisit"])
+    reported = dated.groupby(dated["DateOfVisit"].dt.to_period("M")).size()
+
+    acted = f_merged[f_merged["Status"].isin(["Closed", "Escalated"])].dropna(subset=["Modified"])
+    closed = acted[acted["Status"] == "Closed"].groupby(acted["Modified"].dt.to_period("M")).size()
+    escalated = acted[acted["Status"] == "Escalated"].groupby(acted["Modified"].dt.to_period("M")).size()
+
+    frame = pd.concat({"Issues": reported, "Closed": closed, "Escalated": escalated}, axis=1)
+    if frame.empty:
+        return pd.DataFrame()
+
+    full_range = pd.period_range(frame.index.min(), frame.index.max(), freq="M")
+    frame = frame.reindex(full_range).fillna(0).astype(int)
+    frame["ActionTaken"] = frame["Closed"] + frame["Escalated"]
+    for c in cols + ["ActionTaken"]:
+        frame[f"Cum{c}"] = frame[c].cumsum()
+
+    frame = frame.rename_axis("Period").reset_index()
+    frame["Period"] = frame["Period"].dt.to_timestamp()
+    return frame
 
 
 def _format_minutes(total_minutes: float) -> str:
