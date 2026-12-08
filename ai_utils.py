@@ -21,6 +21,7 @@ working with AI features simply turned off.
 from __future__ import annotations
 
 import json
+import re
 import streamlit as st
 
 try:
@@ -87,24 +88,73 @@ NOT_CONFIGURED_MSG = (
 )
 
 
-def _chat(user_prompt: str, temperature: float = 0.3, json_mode: bool = False) -> str:
+# gpt-oss-120b is a REASONING model: its hidden "thinking" tokens count against the
+# output limit. A small max_tokens lets the model run out of budget before it writes
+# the answer (empty / cut-off reply). So: low reasoning effort + a roomy limit.
+DEFAULT_MAX_TOKENS = 1500
+JSON_MAX_TOKENS = 2500
+
+
+@st.cache_data(show_spinner=False, ttl=600)
+def _cached_chat(user_prompt: str, temperature: float, fmt: str, max_tokens: int) -> str:
+    """One Groq call. RAISES on any failure, so Streamlit never caches an error
+    (st.cache_data only stores successful returns)."""
     client = _get_client()
     if client is None:
+        raise RuntimeError("not configured")
+    kwargs = dict(
+        model=MODEL,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=temperature,
+        max_tokens=max_tokens,
+        # extra_body works on any version of the groq package
+        extra_body={"reasoning_effort": "low", "include_reasoning": False},
+    )
+    if fmt == "themes_schema":
+        # strict schema = guaranteed-valid JSON on gpt-oss models (plain json_object mode
+        # makes Groq reject the call with json_validate_failed when the output is imperfect)
+        kwargs["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "comment_themes",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "themes": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "theme": {"type": "string"},
+                                    "count": {"type": "integer"},
+                                },
+                                "required": ["theme", "count"],
+                                "additionalProperties": False,
+                            },
+                        }
+                    },
+                    "required": ["themes"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+    resp = client.chat.completions.create(**kwargs)
+    text = (resp.choices[0].message.content or "").strip()
+    if not text:
+        raise ValueError("empty response (the model likely ran out of output tokens)")
+    return text
+
+
+def _chat(user_prompt: str, temperature: float = 0.3, fmt: str = "text",
+          max_tokens: int = DEFAULT_MAX_TOKENS) -> str:
+    if _get_client() is None:
         return NOT_CONFIGURED_MSG
     try:
-        kwargs = dict(
-            model=MODEL,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=temperature,
-            max_tokens=900,
-        )
-        if json_mode:
-            kwargs["response_format"] = {"type": "json_object"}
-        resp = client.chat.completions.create(**kwargs)
-        return resp.choices[0].message.content.strip()
+        return _cached_chat(user_prompt, temperature, fmt, max_tokens)
     except Exception as e:
         return (
             f"⚠️ BDS MEAL AI couldn't complete that request right now "
@@ -112,7 +162,6 @@ def _chat(user_prompt: str, temperature: float = 0.3, json_mode: bool = False) -
         )
 
 
-@st.cache_data(show_spinner=False, ttl=600)
 def generate_executive_summary(context_str: str) -> str:
     prompt = f"""Here is the current MEAL FIMS dashboard data (already filtered to the \
 user's selection):
@@ -125,7 +174,6 @@ Do not simply restate every number - synthesize."""
     return _chat(prompt, temperature=0.3)
 
 
-@st.cache_data(show_spinner=False, ttl=300)
 def answer_question(question: str, context_str: str) -> str:
     prompt = f"""Current MEAL FIMS dashboard data (already filtered to the user's \
 selection):
@@ -139,7 +187,6 @@ plainly rather than guessing. Be concise and practical."""
     return _chat(prompt, temperature=0.2)
 
 
-@st.cache_data(show_spinner=False, ttl=600)
 def explain_data_quality(notes_str: str) -> str:
     prompt = f"""Here are the data quality findings from the latest FIMS refresh:
 
@@ -150,7 +197,6 @@ manages the SharePoint lists, and what they should do about each issue."""
     return _chat(prompt, temperature=0.2)
 
 
-@st.cache_data(show_spinner=False, ttl=600)
 def generate_priority_narrative(records_str: str) -> str:
     prompt = f"""Here are the monitoring records currently flagged as highest priority \
 (need immediate attention), with how long each has been open (deterministically \
@@ -164,37 +210,101 @@ practical, no filler."""
     return _chat(prompt, temperature=0.3)
 
 
-@st.cache_data(show_spinner=False, ttl=600)
-def summarize_comment_themes(comments_str: str) -> dict:
-    """Returns {theme_name: count}. Falls back to an empty dict on failure."""
-    prompt = f"""Here are officer comments logged against field issues:
+def _parse_theme_counts(raw: str) -> dict:
+    """Tolerant parser: accepts plain JSON, ```json fences, text around the JSON,
+    {"themes": {...}} wrappers, [{"theme": .., "count": ..}] lists, and numeric strings."""
+    txt = re.sub(r"```(?:json)?", "", raw, flags=re.I).strip()
+    m = re.search(r"[\{\[].*[\}\]]", txt, re.S)
+    data = json.loads(m.group(0) if m else txt)
+
+    if isinstance(data, dict) and len(data) == 1:
+        only = next(iter(data.values()))
+        if isinstance(only, (dict, list)):
+            data = only
+
+    pairs = []
+    if isinstance(data, dict):
+        pairs = list(data.items())
+    elif isinstance(data, list):
+        for e in data:
+            if isinstance(e, dict):
+                name = e.get("theme") or e.get("name") or e.get("category") or e.get("label")
+                pairs.append((name, e.get("count", e.get("n", e.get("value")))))
+
+    out = {}
+    for k, v in pairs:
+        try:
+            n = int(float(v))
+        except (TypeError, ValueError):
+            continue
+        if k and n > 0:
+            out[str(k).strip()] = n
+    return out
+
+
+def summarize_comment_themes(comments_str: str):
+    """Returns (themes: {theme_name: count}, error_message_or_None)."""
+    if _get_client() is None:
+        return {}, "BDS MEAL AI is not connected (no API key)."
+    prompt = f"""Here are officer comments logged against field issues (they may be in \
+English, Sinhala or Tamil):
 
 {comments_str}
 
 Group these comments into 4-7 short thematic categories that genuinely fit THIS \
 data (e.g. things like "Resource constraint", "Beneficiary dispute", "Needs \
 follow-up visit", "Training/awareness gap", "Logistics delay" - but choose whatever \
-categories actually match what you read, don't force these exact labels). Count how \
-many comments fall into each theme.
+categories actually match what you read, don't force these exact labels). Write theme \
+names in English. Count how many comments fall into each theme.
 
 Respond with ONLY a JSON object mapping theme name to count, nothing else. \
 Example: {{"Resource constraint": 5, "Needs follow-up visit": 3}}"""
-    raw = _chat(prompt, temperature=0.1, json_mode=True)
+    attempts = []   # error notes, shown only if every attempt fails
+
+    # Attempt 1: strict JSON schema (guaranteed shape)
     try:
-        data = json.loads(raw)
-        return {str(k): int(v) for k, v in data.items() if isinstance(v, (int, float))}
-    except Exception:
-        return {}
+        themes = _parse_theme_counts(_cached_chat(prompt, 0.1, "themes_schema", JSON_MAX_TOKENS))
+        if themes:
+            return themes, None
+        attempts.append("schema: empty result")
+    except Exception as e:
+        attempts.append(f"schema: {type(e).__name__}")
+        # Groq returns what the model wrote in the error body - try to salvage it
+        try:
+            body = getattr(e, "body", None) or {}
+            failed = (body.get("error", body) or {}).get("failed_generation")
+            if failed:
+                themes = _parse_theme_counts(str(failed))
+                if themes:
+                    return themes, None
+        except Exception:
+            pass
+
+    # Attempt 2: plain text, no response_format - our tolerant parser extracts the JSON
+    try:
+        themes = _parse_theme_counts(_cached_chat(prompt, 0.1, "text", JSON_MAX_TOKENS))
+        if themes:
+            return themes, None
+        attempts.append("text: no theme counts found")
+    except Exception as e:
+        attempts.append(f"text: {type(e).__name__}: {str(e)[:160]}")
+
+    return {}, " | ".join(attempts)
 
 
-@st.cache_data(show_spinner=False, ttl=600)
 def explain_trend(trend_str: str) -> str:
-    prompt = f"""Here is the month-by-month trend of visits, issues logged, and \
-issues closed:
+    prompt = f"""Here is the month-by-month trend table for the filtered FIMS data. Columns:
+- Visits: monitoring visits in that month
+- Issues: issues reported (by visit month)
+- Closed / Escalated / ActionTaken: issues closed, escalated, and the two combined
+  (by the month the action was recorded)
+- Cum*: running totals of each from the first month
+- Gap: cumulative Issues minus cumulative ActionTaken (a rough backlog indicator)
 
 {trend_str}
 
-In 2-3 sentences, point out any notable spike, drop, or pattern worth MEAL \
-leadership's attention - and whether the team is keeping pace with new issues \
-(closing at least as many as are being logged)."""
+In 3-4 short sentences, point out: (1) any notable spike, drop or pattern in new issues, \
+(2) whether action taken is keeping pace with issues reported (use the monthly figures and \
+whether Gap is growing or shrinking), and (3) how Closed compares with Escalated. Quote \
+the actual numbers from the table. Do not invent anything that is not in it."""
     return _chat(prompt, temperature=0.2)
