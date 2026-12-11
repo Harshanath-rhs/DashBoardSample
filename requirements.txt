@@ -2,3 +2,4 @@ streamlit>=1.37
 pandas>=2.0
 plotly>=5.22
 groq>=0.11
+streamlit-aggrid>=1.0.5
