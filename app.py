@@ -26,7 +26,7 @@ from PIL import Image
 try:
     from st_aggrid import AgGrid, GridOptionsBuilder
     _AGGRID_OK = True
-except ImportError: 
+except ImportError:   # app still works (without column filters) if the package is missing
     _AGGRID_OK = False
 
 from data_utils import (
@@ -340,7 +340,10 @@ ai_on = ai_utils.is_available()
 
 html('<div id="sec-top"></div>')
 
-# ---------------------------------------------------------------- consistent emoji look
+# ---------------------------------------------------------------- consistent emoji look (Chrome = Edge)
+# Emojis are drawn by whatever emoji font each browser/OS picks, so they look different from browser to
+# browser. We load ONE emoji font (Noto Color Emoji) and list it right after the normal text fonts on every
+# element that shows emojis. Normal letters/digits are still drawn by Inter/Segoe UI/Arial, never by the emoji font.
 html(
     """
     <style>
@@ -1257,6 +1260,7 @@ with st.container(key="card_export"):
                 _skip_cols = {
                     "Issues (Name [Status/Flag])", "Officer Comments",
                     "BeneficiaryName", "Intervention", "Latitude", "Longitude",
+                    "UnsolvedIssues",   # the issues table above already shows every issue with its status
                 }
                 _short, _long = [], []
                 for _c, _v in _row.items():
