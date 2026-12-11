@@ -340,6 +340,30 @@ ai_on = ai_utils.is_available()
 
 html('<div id="sec-top"></div>')
 
+# ---------------------------------------------------------------- consistent emoji look (Chrome = Edge)
+# Emojis are drawn by whatever emoji font each browser/OS picks, so they look different from browser to
+# browser. We load ONE emoji font (Noto Color Emoji) and list it right after the normal text fonts on every
+# element that shows emojis. Normal letters/digits are still drawn by Inter/Segoe UI/Arial, never by the emoji font.
+html(
+    """
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=Noto+Color+Emoji&display=swap');
+    </style>
+    <style>
+    .lb-badge, .lb-title, .kpi-icon, .sec-icon, .sb-brand-icon, .sb-btn, .notice, .chip, .legend,
+    .empty-state .big, .ai-pill, .hint, .hero-text, .pill,
+    .stApp [data-testid="stExpander"] summary p,
+    .stApp [data-baseweb="tab"] p,
+    .stApp button p,
+    .stApp [data-testid="stLinkButton"] p,
+    .stApp [data-testid="stBaseLinkButton-secondary"] p,
+    .stApp .stCheckbox label p {
+        font-family: Inter, "Segoe UI", Arial, "Noto Color Emoji", sans-serif !important;
+    }
+    </style>
+    """
+)
+
 # ---------------------------------------------------------------- Hero header
 FIMS_URI = img_data_uri("logo.png")
 FIMS_IMG = f'<img src="{FIMS_URI}" class="hero-logo" alt="FIMS logo">' if FIMS_URI else ""
