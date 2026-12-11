@@ -23,6 +23,12 @@ import streamlit as st
 from plotly.subplots import make_subplots
 from PIL import Image
 
+try:
+    from st_aggrid import AgGrid, GridOptionsBuilder
+    _AGGRID_OK = True
+except ImportError:   # app still works (without column filters) if the package is missing
+    _AGGRID_OK = False
+
 from data_utils import (
     load_data, apply_filters, build_export_table, build_leaderboards, get_last_refresh_time,
     get_priority_records, build_monthly_trend,
@@ -72,6 +78,17 @@ st.markdown(f"<style>{CSS_PATH.read_text(encoding='utf-8')}</style>", unsafe_all
 
 
 # ---------------------------------------------------------------- UI helpers
+def _pretty_label(name) -> str:
+    """'BackgroundSituation' -> 'Background Situation', 'DateOfVisit' -> 'Date of Visit',
+    'NameofResponsibleStaff' -> 'Name of Responsible Staff', 'MEALOfficer' -> 'MEAL Officer'."""
+    s = str(name).replace("_", " ")
+    s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", s)          # fooBar  -> foo Bar
+    s = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", s)        # MEALOfficer -> MEAL Officer
+    s = re.sub(r"\b(Name|Date|Number|Type|Place|Mode|Level|Reason)(of|to|for)\b", r"\1 \2", s)
+    s = re.sub(r"(?<= )(Of|To|For|And)(?= )", lambda m: m.group(1).lower(), s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def esc(v) -> str:
     return _html.escape("" if v is None else str(v))
 
@@ -88,10 +105,11 @@ def rich(text: str) -> str:
     return t.replace("\n", "<br>")
 
 
-def section(icon: str, title: str, sub: str = "") -> None:
+def section(icon: str, title: str, sub: str = "", anchor: str = "") -> None:
     sub_html = f'<div class="sec-sub">{esc(sub)}</div>' if sub else ""
+    id_attr = f' id="{anchor}"' if anchor else ""
     html(
-        f'<div class="sec"><div class="sec-icon">{icon}</div>'
+        f'<div class="sec"{id_attr}><div class="sec-icon">{icon}</div>'
         f'<div><div class="sec-title">{esc(title)}</div>{sub_html}</div>'
         f'<div class="sec-line"></div></div>'
     )
@@ -115,6 +133,66 @@ def html_table(df: pd.DataFrame) -> str:
         for row in df.itertuples(index=False, name=None)
     )
     return f'<div class="tbl-wrap"><table class="tbl"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def record_issues_html(issue_df: pd.DataFrame) -> str:
+    """Colour-coded table of ONE record's issues: Open = red, Escalated = orange, Closed = green."""
+    palette = {   # status -> (label, row background, accent, pill text)
+        "Issue": ("Open", "#FEE2E2", "#DC2626"),
+        "Escalated": ("Escalated", "#FFEDD5", "#F97316"),
+        "Closed": ("Closed", "#DCFCE7", "#16A34A"),
+    }
+    order = {"Issue": 0, "Escalated": 1, "Closed": 2}
+    today = pd.Timestamp.today().normalize()
+
+    def _d(ts):
+        return ts.strftime("%d %b %Y, %I:%M %p") if pd.notna(ts) else "—"
+
+    df = issue_df.copy()
+    df["_o"] = df["Status"].map(order).fillna(0)
+    df = df.sort_values(["_o", "Created"])
+
+    th_style = "padding:9px 10px;text-align:left;background:#6D28D9;color:#fff;font-weight:600;white-space:nowrap;"
+    head = "".join(
+        f'<th style="{th_style}">{c}</th>'
+        for c in ["#", "Issue", "Status", "Severity", "Officer comment",
+                  "Identified on", "Action taken on", "Days"]
+    )
+    td = "padding:8px 10px;vertical-align:top;border-bottom:1px solid rgba(0,0,0,.08);color:#1f2937;"
+    rows = []
+    for i, r in enumerate(df.itertuples(), 1):
+        label, bg, accent = palette.get(r.Status, palette["Issue"])
+        pill = (
+            f'<span style="background:{accent};color:#fff;padding:2px 10px;border-radius:999px;'
+            f'font-weight:600;font-size:12px;white-space:nowrap;">{label}</span>'
+        )
+        sev_color = CATEGORY_COLORS.get(r.Flag, "#9CA3AF")
+        sev = f'<span style="color:{sev_color};font-size:15px;">●</span> {esc(r.Flag)}'
+        comment = esc(r.Comment).replace("\n", "<br>") if str(r.Comment).strip() else "—"
+        if r.Status == "Issue":
+            days = f"{max((today - r.Created.normalize()).days, 0)}d open" if pd.notna(r.Created) else "—"
+            action_on = "—"
+        else:
+            days = (f"{max((r.Modified - r.Created).days, 0)}d to act"
+                    if pd.notna(r.Created) and pd.notna(r.Modified) else "—")
+            action_on = _d(r.Modified)
+        rows.append(
+            f'<tr style="background:{bg};border-left:5px solid {accent};">'
+            f'<td style="{td}border-left:5px solid {accent};">{i}</td>'
+            f'<td style="{td}min-width:200px;">{esc(r.IssueName)}</td>'
+            f'<td style="{td}">{pill}</td>'
+            f'<td style="{td}white-space:nowrap;">{sev}</td>'
+            f'<td style="{td}min-width:240px;">{comment}</td>'
+            f'<td style="{td}white-space:nowrap;">{_d(r.Created)}</td>'
+            f'<td style="{td}white-space:nowrap;">{action_on}</td>'
+            f'<td style="{td}white-space:nowrap;">{days}</td>'
+            "</tr>"
+        )
+    return (
+        '<div style="overflow-x:auto;border-radius:10px;border:1px solid rgba(0,0,0,.1);">'
+        '<table style="width:100%;border-collapse:collapse;font-size:13px;">'
+        f"<thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+    )
 
 
 def style_fig(fig, **layout):
@@ -260,6 +338,8 @@ records, issues, merged, notes = load_data()
 last_refresh = get_last_refresh_time()
 ai_on = ai_utils.is_available()
 
+html('<div id="sec-top"></div>')
+
 # ---------------------------------------------------------------- Hero header
 FIMS_URI = img_data_uri("logo.png")
 FIMS_IMG = f'<img src="{FIMS_URI}" class="hero-logo" alt="FIMS logo">' if FIMS_URI else ""
@@ -404,7 +484,7 @@ html(
 )
 
 # ---------------------------------------------------------------- BDS MEAL AI Insights
-html('<div class="gap-md"></div>')
+html('<div class="gap-md" id="sec-ai"></div>')
 with st.container(key="wrap_ai"):
     with st.expander("⚗️  BDS MEAL AI Insights", expanded=False):
         if not ai_on:
@@ -550,7 +630,7 @@ with st.container(key="wrap_ai"):
                         st.markdown(st.session_state["ai_trend_note"])
 
 # ---------------------------------------------------------------- Staff Leaderboard
-section("🏆", "Staff Leaderboard", "Quick problem solvers & best responders")
+section("🏆", "Staff Leaderboard", "Quick problem solvers & best responders", anchor="sec-leaderboard")
 
 all_staff = sorted(f_records["NameofResponsibleStaff"].dropna().unique().tolist())
 solvers_df, responders_df = build_leaderboards(f_merged, all_staff)
@@ -604,7 +684,7 @@ with st.expander("📋  View full staff leaderboard", expanded=False):
             html(html_table(_display_ready(responders_df)))
 
 # ---------------------------------------------------------------- Charts
-section("📊", "Analytics", "Visits, severity and issue distribution")
+section("📊", "Analytics", "Visits, severity and issue distribution", anchor="sec-analytics")
 
 # Row 1
 c1, c2, c_age = st.columns(3)
@@ -778,7 +858,7 @@ with st.container(key="card_staffstatus"):
         hint("No issues logged for the current filter selection.")
 
 # Row 4 – Map
-section("🗺️", "Field Map", "Geo-tagged monitoring visits")
+section("🗺️", "Field Map", "Geo-tagged monitoring visits", anchor="sec-map")
 with st.container(key="card_map"):
     chart_head("Map of Monitoring Visits")
     show_names = st.checkbox("Show beneficiary names on map", value=False)
@@ -988,7 +1068,7 @@ with c9:
         st.plotly_chart(fig, use_container_width=True)
 
 # ---------------------------------------------------------------- Data quality
-section("🧪", "Data Quality", "Duplicates, orphans and unmapped issues")
+section("🧪", "Data Quality", "Duplicates, orphans and unmapped issues", anchor="sec-dq")
 with st.expander("🧪  View data quality notes", expanded=False):
     with st.container(key="plain_dq"):
         has_duplicates = notes["duplicate_records_dropped"] > 0
@@ -1037,20 +1117,163 @@ with st.expander("🧪  View data quality notes", expanded=False):
                         st.markdown(st.session_state["ai_dq_note"])
 
 # ---------------------------------------------------------------- Explore & Export
-section("🧭", "Explore & Export Data", "Search the filtered records and download as CSV")
+section("🧭", "Explore & Export Data", "Search the filtered records and download as CSV", anchor="sec-explore")
 with st.container(key="card_export"):
     search = st.text_input("Search (beneficiary, staff, intervention, district, issue text, comment)", "")
 
     export_df = build_export_table(f_records, f_merged)
+    base_df = export_df          # option lists for the value pickers come from this (stable)
     if search:
         s = search.strip().lower()
         mask = export_df.astype(str).apply(lambda col: col.str.lower().str.contains(s, na=False)).any(axis=1)
         export_df = export_df[mask]
 
-    st.dataframe(export_df, use_container_width=True)
+    # ---- Excel-style "tick the values you want" filters (searchable lists) ----
+    def _as_text(series: pd.Series) -> pd.Series:
+        if pd.api.types.is_datetime64_any_dtype(series):
+            return series.dt.strftime("%Y-%m-%d").fillna("")
+        return series.fillna("").astype(str)
+
+    _pickable = []
+    for _c in base_df.columns:
+        _t = _as_text(base_df[_c])
+        if _t.nunique() <= 2000 and _t.str.len().max() <= 80:   # skip long free-text columns
+            _pickable.append(_c)
+
+    with st.expander("▽  Pick values to filter", expanded=False):
+        hint("Choose a column, then tick the values you want. Type inside a list to search it.")
+        _default_cols = [c for c in ["BeneficiaryName", "Intervention", "District"] if c in _pickable]
+        pick_cols = st.multiselect("Columns to filter by", _pickable, default=_default_cols, key="vf_cols")
+        for _c in pick_cols:
+            _opts = sorted(_as_text(base_df[_c]).unique().tolist())
+            _sig = hashlib.md5("|".join(_opts).encode("utf-8")).hexdigest()[:8]
+            _chosen = st.multiselect(_c, _opts, key=f"vf_{_c}_{_sig}")
+            if _chosen:
+                export_df = export_df[_as_text(export_df[_c]).isin(_chosen)]
+
+    shown_df = export_df
+    if _AGGRID_OK:
+        # Excel-style per-column filters (typed filter under every header + filter menu).
+        # Dates -> plain text so the grid filters them cleanly.
+        grid_df = export_df.copy()
+        for _c in grid_df.select_dtypes(include=["datetime", "datetimetz"]).columns:
+            grid_df[_c] = grid_df[_c].dt.strftime("%Y-%m-%d")
+
+        gb = GridOptionsBuilder.from_dataframe(grid_df)
+        gb.configure_default_column(
+            filter=True, floatingFilter=True, sortable=True, resizable=True, minWidth=130,
+        )
+        gb.configure_pagination(paginationAutoPageSize=False, paginationPageSize=25)
+
+        # Long text columns (issues, comments...): wrap the text, grow the row to fit,
+        # and show the full text in a tooltip on hover.
+        _long_cols = [
+            c for c in grid_df.columns
+            if not pd.api.types.is_numeric_dtype(grid_df[c])
+            and grid_df[c].fillna("").astype(str).str.len().max() > 60
+        ]
+        for _c in grid_df.columns:
+            _col_opts = dict(header_name=_pretty_label(_c))      # nicely spaced column titles
+            if _c in _long_cols:
+                _col_opts.update(wrapText=True, autoHeight=True, width=380, tooltipField=_c)
+            gb.configure_column(_c, **_col_opts)
+        gb.configure_grid_options(tooltipShowDelay=300, enableCellTextSelection=True)
+        # click a row -> full details appear under the table
+        gb.configure_selection("single", use_checkbox=False)
+
+        grid = AgGrid(
+            grid_df,
+            gridOptions=gb.build(),
+            height=560,
+            theme="streamlit",
+            update_on=["filterChanged", "sortChanged", "selectionChanged"],
+            data_return_mode="FILTERED_AND_SORTED",   # only rows left after column filters
+            fit_columns_on_grid_load=False,
+            key="export_grid",
+        )
+        _grid_data = grid["data"] if grid is not None else None
+        shown_df = pd.DataFrame(_grid_data) if _grid_data is not None else grid_df
+        hint(
+            f"Showing {len(shown_df):,} of {len(grid_df):,} records (column filters applied). "
+            "Click any row to read its full details below."
+        )
+
+        # ---- full details of the clicked row ----
+        _sel = grid["selected_rows"] if grid is not None else None
+        _sel_df = pd.DataFrame(_sel) if _sel is not None else pd.DataFrame()
+        if not _sel_df.empty:
+            _row = _sel_df.iloc[0]
+            _rid = str(_row.get("RecordID", "row"))
+            with st.container(key="card_row_detail"):
+                html('<div id="sec-details"></div>')
+                _bname = str(_row.get("BeneficiaryName") or "").strip() or _rid
+                _interv = str(_row.get("Intervention") or "").strip()
+                chart_head(f"Record Details : {_bname}", _interv)
+
+                # ---- Google Maps navigation to the beneficiary's GPS point ----
+                _lat = pd.to_numeric(_row.get("Latitude"), errors="coerce")
+                _lon = pd.to_numeric(_row.get("Longitude"), errors="coerce")
+                if pd.notna(_lat) and pd.notna(_lon) and -90 <= _lat <= 90 and -180 <= _lon <= 180:
+                    _dest = f"{_lat:.6f},{_lon:.6f}"
+                    _b1, _b2, _ = st.columns([1.2, 1, 3])
+                    with _b1:
+                        st.link_button(
+                            "📍 Navigate in Google Maps",
+                            f"https://www.google.com/maps/dir/?api=1&destination={_dest}&travelmode=driving",
+                            use_container_width=True,
+                        )
+                    with _b2:
+                        st.link_button(
+                            "🗺️ View location",
+                            f"https://www.google.com/maps/search/?api=1&query={_dest}",
+                            use_container_width=True,
+                        )
+                else:
+                    hint("No valid GPS coordinates recorded for this beneficiary, so the map link isn't available.")
+
+                # the issue table below replaces these two rolled-up text columns
+                # (name / intervention are in the title; coordinates are behind the map buttons)
+                _skip_cols = {
+                    "Issues (Name [Status/Flag])", "Officer Comments",
+                    "BeneficiaryName", "Intervention", "Latitude", "Longitude",
+                }
+                _short, _long = [], []
+                for _c, _v in _row.items():
+                    if str(_c).startswith("_") or _c in _skip_cols or pd.isna(_v) or str(_v).strip() == "":
+                        continue
+                    (_long if (_c in _long_cols or len(str(_v)) > 80) else _short).append((str(_c), str(_v)))
+                _short = [(_pretty_label(k), v) for k, v in _short]
+                if _short:
+                    html(html_table(pd.DataFrame(_short, columns=["Field", "Value"])))
+
+                # ---- issues of this record (always the FULL list, ignoring sidebar status/flag filters) ----
+                rec_issues = merged[merged["RecordID1"] == _rid]
+                chart_head("Issues logged for this record")
+                if rec_issues.empty:
+                    html('<div class="notice ok">✨ No issues were logged for this record — clean visit.</div>')
+                else:
+                    _n = rec_issues["Status"].value_counts()
+                    html(
+                        '<div class="chip-row">'
+                        f'<span class="chip">{len(rec_issues)} issue(s)</span>'
+                        f'<span class="chip" style="border-color:#DC2626;">🔴 Open: {int(_n.get("Issue", 0))}</span>'
+                        f'<span class="chip" style="border-color:#F97316;">🟠 Escalated: {int(_n.get("Escalated", 0))}</span>'
+                        f'<span class="chip" style="border-color:#16A34A;">🟢 Closed: {int(_n.get("Closed", 0))}</span>'
+                        "</div>"
+                    )
+                    html(record_issues_html(rec_issues))
+                for _c, _v in _long:
+                    st.text_area(
+                        _pretty_label(_c), _v, height=min(400, 80 + 22 * (len(_v) // 90 + _v.count("\n"))),
+                        key=f"detail_{_rid}_{_c}", disabled=True,
+                    )
+    else:
+        # Fallback if streamlit-aggrid isn't installed: plain table, no column filters
+        st.dataframe(export_df, use_container_width=True)
+
     st.download_button(
         "⬇️ Download filtered data as CSV",
-        data=export_df.to_csv(index=False).encode("utf-8-sig"),
+        data=shown_df.to_csv(index=False).encode("utf-8-sig"),
         file_name="fims_dashboard_export.csv",
         mime="text/csv",
     )
